@@ -622,7 +622,7 @@ wheels = [
 
 [[package]]
 name = "tap-rest-api"
-version = "0.2.24"
+version = "0.2.25"
 source = { editable = "." }
 dependencies = [
     { name = "attrs" },

@@ -1,5 +1,18 @@
 ## History
 
+### 0.2.25 (unreleased)
+- feature: `{tie_datetime_next}` in `tie_urls`, one second after the tie value, for APIs
+  whose end bound is exclusive (`end_datetime={tie_datetime_next}`).
+- fix: a tie URL that returns fewer records on its first pass than the full cursor page
+  found at the tie value now raises. With an exclusive end bound at `{tie_datetime}`,
+  0.2.24 read nothing, finished the tie after two empty passes and moved the cursor one
+  second on, losing the tied records past the first cursor page without an error.
+- feature: a stuck stream fails the run. When a read is cut short (`global_timeout` or
+  `max_page`) and the bookmark is still where the run started, the tap writes the state
+  and raises, so the run exits non-zero. Covers cursor, page, offset and token paging,
+  and windowed streams (no window fully drained). A read that reaches the end of the data
+  never fails this way.
+
 ### 0.2.24 (2026-11-19)
 - feature: cursor paging reads a bookmark value shared by more records than fit on a
   page. Tap 0.2.23 raised there, and the next run raised again at the same value. With

@@ -268,6 +268,18 @@ def get_float_timestamp(ts):
     return value
 
 
+def same_bookmark(bookmark_type, a, b):
+    """True if bookmark values a and b are the same point (datetimes compared as
+    instants, so the format and the time zone offset don't matter)."""
+    if a is None or b is None:
+        return a is None and b is None
+    if bookmark_type == "datetime":
+        return parse_datetime_tz(a) == parse_datetime_tz(b)
+    if bookmark_type == "timestamp":
+        return get_float_timestamp(a) == get_float_timestamp(b)
+    return str(a) == str(b)
+
+
 def get_last_update(config, tap_stream_id, record, current):
     last_update = current
     bookmark_type, bookmark_key = get_bookmark_type_and_key(config, tap_stream_id)
