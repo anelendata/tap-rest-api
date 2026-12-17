@@ -3,10 +3,12 @@
 The fake API behaves like Chargify's subscriptions_components list, as checked against
 the API on 2026-11-18: `start_datetime` and `end_datetime` are both inclusive, values are
 whole seconds, `sort` is `updated_at` (ties in a fixed order that isn't the id) or `id`,
-and pages are numbered from 1.
+and pages are numbered from 1. `FakeApi(end_exclusive=True)` behaves like Chargify's
+subscriptions list instead, checked on 2026-12-15: there `end_datetime` is exclusive.
 """
 import datetime
 import functools
+import json
 import urllib.parse as urlparse
 
 import pytest
@@ -18,6 +20,7 @@ BASE = "http://x/subscriptions_components.json?date_field=updated_at&direction=a
 PAGE_URL = BASE + "&sort=updated_at&start_datetime={start_datetime}&page={current_page_one_base}"
 CURSOR_URL = BASE + "&sort=updated_at&start_datetime={last_update}&page=1"
 TIE_URL = BASE + "&sort=id&start_datetime={tie_datetime}&end_datetime={tie_datetime}&page={tie_page}"
+TIE_URL_NEXT = BASE + "&sort=id&start_datetime={tie_datetime}&end_datetime={tie_datetime_next}&page={tie_page}"
 
 
 def ts(sec):
@@ -30,8 +33,9 @@ def parsed(value):
 
 
 class FakeApi:
-    def __init__(self, records, per_page, on_request=None, tie_key=None):
+    def __init__(self, records, per_page, on_request=None, tie_key=None, end_exclusive=False):
         self.records = {r["id"]: dict(r) for r in records}
+        self.end_exclusive = end_exclusive
         self.per_page = per_page
         self.on_request = on_request  # called with (api, request number) before serving
         self.requests = []
@@ -46,8 +50,10 @@ class FakeApi:
         start = parsed(q["start_datetime"])
         end = parsed(q["end_datetime"]) if "end_datetime" in q else None
         page, per_page = int(q["page"]), int(q["per_page"])
+        def before_end(value):
+            return end is None or (value < end if self.end_exclusive else value <= end)
         rows = [r for r in self.records.values()
-                if parsed(r["updated_at"]) >= start and (end is None or parsed(r["updated_at"]) <= end)]
+                if parsed(r["updated_at"]) >= start and before_end(parsed(r["updated_at"]))]
         if q["sort"] == "id":
             rows.sort(key=lambda r: r["id"])
         else:
@@ -62,7 +68,7 @@ class FakeApi:
         return [u for u in self.requests if "sort=id" in u]
 
 
-def config(url, per_page, tie=True):
+def config(url, per_page, tie=True, tie_url=TIE_URL):
     cfg = {
         "streams": "subscriptions_components",
         "url": url,
@@ -76,7 +82,7 @@ def config(url, per_page, tie=True):
         "offset_start": 0,
     }
     if tie:
-        cfg["tie_urls"] = {"subscriptions_components": TIE_URL}
+        cfg["tie_urls"] = {"subscriptions_components": tie_url}
     return cfg
 
 
@@ -302,3 +308,128 @@ def test_full_sync_saves_a_bookmark_past_a_fully_read_tie(monkeypatch):
     s2.started_at = datetime.datetime.now()
     s2.sync_rows(state, "subscriptions_components")
     assert written == []
+
+
+# An API whose end bound is exclusive (Chargify's subscriptions list): end_datetime set
+# to the tie value returns nothing.
+
+def test_exclusive_end_tie_url_ending_at_the_tie_value_fails(monkeypatch):
+    """Tap 0.2.24 read nothing here, finished the tie after two empty passes and moved
+    one second on: the tied records past the first cursor page were lost without an
+    error. A full cursor page was at the tie value, so an empty first pass means the
+    tie URL is wrong."""
+    api = FakeApi(burst(), per_page=200, end_exclusive=True)
+    with pytest.raises(RuntimeError, match="tie URL returned 0 records"):
+        drain(monkeypatch, config(CURSOR_URL, 200), api)
+    assert len(api.tie_requests()) == 1
+
+
+def test_exclusive_end_tie_url_with_tie_datetime_next_reads_every_tied_record(monkeypatch):
+    api = FakeApi(burst(), per_page=200, end_exclusive=True)
+    completed, last_update, written = drain(
+        monkeypatch, config(CURSOR_URL, 200, tie_url=TIE_URL_NEXT), api)
+    assert completed
+    assert ids(written) == set(api.records)
+    assert len(written) == len(api.records)
+    q = urlparse.parse_qs(urlparse.urlparse(api.tie_requests()[0]).query)
+    assert parse_datetime_tz(q["start_datetime"][0]) == parse_datetime_tz(ts(100))
+    assert parse_datetime_tz(q["end_datetime"][0]) == parse_datetime_tz(ts(101))
+
+
+def test_tie_datetime_next_uses_the_configured_datetime_format(monkeypatch):
+    cfg = config(CURSOR_URL, 200, tie_url=TIE_URL_NEXT)
+    cfg["url_param_isoformat_use_zulu"] = True
+    recs = [{"id": i, "updated_at": "2026-01-01T00:00:59Z"} for i in range(250)]
+    api = FakeApi(recs, per_page=200, end_exclusive=True)
+    cfg["start_datetime"] = "2026-01-01T00:00:00Z"
+    completed, _, written = drain(monkeypatch, cfg, api)
+    assert completed and len(written) == 250
+    assert "end_datetime=2026-01-01T00%3A01%3A00Z" in api.tie_requests()[0]
+
+
+# A stream that is stuck: the read is cut short (global_timeout) and the bookmark is
+# where the run started, so every later run would stop at the same place.
+
+def run_sync(monkeypatch, cfg, state, api, timeout_after=None):
+    """sync_rows end to end. Returns (state, written, states written, error)."""
+    import tap_rest_api.sync as S
+    written, states = [], []
+    patch(monkeypatch, api, written)
+    monkeypatch.setattr(S.singer, "write_state", lambda st: states.append(json.loads(json.dumps(st))))
+    monkeypatch.setattr(S.singer, "write_schema", lambda *a, **k: None)
+    monkeypatch.setattr(S.Schema, "load_schema", lambda self, stream: SCHEMA)
+    cfg = dict(cfg, end_datetime=ts(100_000))
+    if timeout_after is not None:
+        cfg["global_timeout"] = 1
+    base = len(api.requests)
+    s = S.Sync(cfg, {}, None)
+    s.started_at = datetime.datetime.now()
+    if timeout_after is not None:
+        cfg["global_timeout"] = 1
+        real = datetime.datetime
+
+        class Clock(real):
+            @classmethod
+            def now(cls, tz=None):
+                late = len(api.requests) - base >= timeout_after
+                return real.now(tz) + (datetime.timedelta(hours=1) if late else datetime.timedelta(0))
+        monkeypatch.setattr(S.datetime, "datetime", Clock)
+    try:
+        new_state = s.sync_rows(json.loads(json.dumps(state)), "subscriptions_components")
+        error = None
+    except RuntimeError as e:
+        new_state, error = None, e
+    monkeypatch.undo()
+    return new_state, written, states, error
+
+
+def bookmark(state):
+    return parse_datetime_tz(state["bookmarks"]["subscriptions_components"]["last_update"])
+
+
+def test_a_run_that_times_out_after_moving_forward_does_not_fail(monkeypatch):
+    api = FakeApi(burst(), per_page=200, end_exclusive=True)
+    # cursor page 1 (to the tie), cursor page 2 (all at the tie), then the timeout
+    state, written, _, error = run_sync(
+        monkeypatch, config(CURSOR_URL, 200, tie_url=TIE_URL_NEXT), {}, api, timeout_after=2)
+    assert error is None
+    assert bookmark(state) == parse_datetime_tz(ts(100))
+
+
+def test_timeout_twice_at_the_same_bookmark_fails_the_second_run_then_a_longer_run_heals(monkeypatch):
+    api = FakeApi(burst(), per_page=200, end_exclusive=True)
+    cfg = config(CURSOR_URL, 200, tie_url=TIE_URL_NEXT)
+    state1, written1, _, error = run_sync(monkeypatch, cfg, {}, api, timeout_after=2)
+    assert error is None and bookmark(state1) == parse_datetime_tz(ts(100))
+
+    # The next run starts at the tie and stops inside it again
+    _, written2, states2, error = run_sync(monkeypatch, cfg, state1, api, timeout_after=2)
+    assert error is not None and "isn't moving forward" in str(error)
+    # The state is written before failing, still at the tie
+    assert bookmark(states2[-1]) == parse_datetime_tz(ts(100))
+
+    # A run with time to read the tie heals it, nothing missing
+    state3, written3, _, error = run_sync(monkeypatch, cfg, states2[-1], api)
+    assert error is None
+    assert ids(written1 + written2 + written3) == set(api.records)
+    assert bookmark(state3) == parse_datetime_tz(ts(150))
+
+
+def test_a_quiet_run_at_the_same_bookmark_does_not_fail(monkeypatch):
+    """Nothing new since the bookmark: the read ends on a short page, so it completed."""
+    api = FakeApi(burst(), per_page=200, end_exclusive=True)
+    cfg = config(CURSOR_URL, 200, tie_url=TIE_URL_NEXT)
+    start = {"bookmarks": {"subscriptions_components": {"last_update": ts(150)}}}
+    state, written, _, error = run_sync(monkeypatch, cfg, start, api)
+    assert error is None
+    assert bookmark(state) == parse_datetime_tz(ts(150))
+    assert [r["id"] for r in written] == [5049]  # the record at the bookmark, read again
+
+
+def test_a_run_timing_out_before_its_first_request_fails(monkeypatch):
+    api = FakeApi(burst(), per_page=200, end_exclusive=True)
+    start = {"bookmarks": {"subscriptions_components": {"last_update": ts(10)}}}
+    _, written, states, error = run_sync(
+        monkeypatch, config(CURSOR_URL, 200, tie_url=TIE_URL_NEXT), start, api, timeout_after=0)
+    assert error is not None and written == []
+    assert bookmark(states[-1]) == parse_datetime_tz(ts(10))

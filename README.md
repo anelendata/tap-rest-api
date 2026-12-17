@@ -273,14 +273,21 @@ exactly the records at one value, in a fixed order, paged by number:
 }
 ```
 
+`{tie_datetime}` is the tie value. If the API's end bound is exclusive, end the tie URL
+at `{tie_datetime_next}` (*new in 0.2.25*), one second after the tie value:
+`...&start_datetime={tie_datetime}&end_datetime={tie_datetime_next}...`.
+
 When a full page can't move the cursor, the tap reads the tie URL page by page
 (`{tie_page}` from 1), then reads it again. A record that changes during a pass leaves
 the list and the records behind it move up one place, so one can slip onto a page
 already read; the next pass picks it up. The read ends when a pass finds nothing new, or
 fails after `tie_max_passes` (default 3) passes. Then the cursor moves one second past the
-tie value, so bookmark values must be whole seconds, and both bounds of the tie URL must
-be inclusive. The tap fails if the tie URL returns a record at another value. A timeout
-during the tie read leaves the cursor at the tie value, so the next run reads it again.
+tie value, so bookmark values must be whole seconds, and the tie URL must return every
+record at the tie value. The tap fails if the tie URL returns a record at another value,
+or if its first pass returns fewer than `items_per_page` records (a full cursor page was
+at the tie value, so fewer means the URL misses some, as an exclusive end bound at
+`{tie_datetime}` does). A timeout during the tie read leaves the cursor at the tie value,
+so the next run reads it again.
 
 #### Multi-stream bookmark keys
 
@@ -541,6 +548,15 @@ Here is an example for the [Chargify API](https://developers.chargify.com/docs/a
 ```
 
 ## State
+
+**A stuck stream fails the run** (*new in 0.2.25*). When a read is cut short by
+`global_timeout` or `max_page` and the stream's bookmark is still where the run started
+(with windowing: no window was fully drained), the next run would stop at the same
+place. The tap writes the state and then fails (non-zero exit), so the stream doesn't
+stay stuck without anyone noticing. Run it once with a longer `global_timeout` to get
+past a backlog or a tie too big for one run. A read that reaches the end of the data
+never fails this way, however few records it found, and neither does a read cut short
+after the bookmark moved forward.
 
 This tap emits [state](https://github.com/singer-io/getting-started/blob/master/docs/CONFIG_AND_STATE.md#state-file).
 The command also takes a state file as input with the `--state <file-name>` option.

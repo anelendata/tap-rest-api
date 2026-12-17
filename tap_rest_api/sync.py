@@ -34,6 +34,7 @@ from .helper import (
     get_windowed_endpoint_params,
     iter_window_bounds,
     get_window_seconds,
+    same_bookmark,
 )
 from .schema import Schema
 
@@ -140,24 +141,41 @@ class Sync(object):
         with metrics.record_counter(tap_stream_id) as counter:
             if (window_seconds and bookmark_type in ("datetime", "timestamp")
                     and start is not None and end is not None):
-                current_state = self._sync_windowed(
+                current_state, completed = self._sync_windowed(
                     current_state, tap_stream_id, schema, start, end, bookmark_type,
                     window_seconds, prev_written_record, counter, raw_output)
+                last_update = singer.get_bookmark(current_state, tap_stream_id, "last_update", start)
             else:
                 completed, last_update, prev_written_record = self._drain_pages(
                     tap_stream_id, params, schema, end, last_update,
                     prev_written_record, counter, raw_output)
                 # Not windowing: advance the bookmark to the max value seen (legacy behavior).
-                if bookmark_type == "timestamp" and len(str(int(last_update))) == 10:
-                    last_update = int(last_update * 1000)
+                bookmark = last_update
+                if bookmark_type == "timestamp" and len(str(int(bookmark))) == 10:
+                    bookmark = int(bookmark * 1000)
                 current_state = singer.write_bookmark(
-                    current_state, tap_stream_id, "last_update", last_update)
+                    current_state, tap_stream_id, "last_update", bookmark)
                 if prev_written_record:
                     current_state = singer.write_bookmark(
                         current_state, tap_stream_id, "last_record_extracted",
                         json.dumps(prev_written_record))
                 if raw_output is False:
                     singer.write_state(current_state)
+
+        # A read cut short (global_timeout or max_page) that ends where it started will
+        # stop at the same place next run, and the run after: the stream is stuck, for
+        # example on a tie or a backlog too big for one run. Fail the run, so it is seen.
+        # The state is written first, so the target keeps what was read. A read that
+        # reached the end of the data is never stuck, however few records it found.
+        if not completed and same_bookmark(bookmark_type, last_update, start):
+            if raw_output is False:
+                singer.write_state(current_state)
+            raise RuntimeError(
+                f"{tap_stream_id}: the read stopped before the end of the data "
+                f"(global_timeout or max_page), and the bookmark is still {start_str}, "
+                f"where this run started. The stream isn't moving forward. If more "
+                f"records share one value or are waiting than one run can read, run it "
+                f"once with a longer global_timeout.")
 
         return current_state
 
@@ -386,8 +404,16 @@ class Sync(object):
 
         ``tie_url`` must return exactly the records at that value, in an order that
         doesn't change between requests (for example sorted by id), paged by
-        ``{tie_page}`` (1-based). ``{tie_datetime}`` is the tie value. Example:
-        ``...?sort=id&start_datetime={tie_datetime}&end_datetime={tie_datetime}&page={tie_page}``.
+        ``{tie_page}`` (1-based). ``{tie_datetime}`` is the tie value and
+        ``{tie_datetime_next}`` one second after it. Examples, for an API whose end
+        bound is inclusive and for one whose end bound is exclusive:
+        ``...?sort=id&start_datetime={tie_datetime}&end_datetime={tie_datetime}&page={tie_page}``
+        ``...?sort=id&start_datetime={tie_datetime}&end_datetime={tie_datetime_next}&page={tie_page}``
+
+        The tie is read only after a full cursor page at the tie value, so the first
+        pass must return at least ``items_per_page`` records. If it returns fewer, the
+        tie URL doesn't return every record at the value (for example an exclusive end
+        bound set to ``{tie_datetime}``), and the read fails.
 
         The records are read again until a full pass finds nothing new. If a record at
         the tie value changes during a pass, it leaves the list and the records behind
@@ -414,6 +440,7 @@ class Sync(object):
             record_level = record_level.get(tap_stream_id)
 
         tie_dt = parse_datetime_tz(tie_value)
+        tie_next = format_datetime(self.config, tie_dt + datetime.timedelta(seconds=1))
         if end and tie_dt >= parse_datetime_tz(end):
             LOGGER.info(f"{tap_stream_id}: tie at {tie_value} is at or after the end {end}.")
             return "past_end", None
@@ -431,7 +458,8 @@ class Sync(object):
                                    f"{tie_value}. The cursor stays there.")
                     return "timeout", None
                 tie_params = dict(params)
-                tie_params.update({"tie_datetime": tie_value, "tie_page": tie_page})
+                tie_params.update({"tie_datetime": tie_value, "tie_datetime_next": tie_next,
+                                   "tie_page": tie_page})
                 endpoint = get_endpoint(tie_url, tap_stream_id, tie_params)
                 LOGGER.info("GET %s (tie at %s, pass %d)", endpoint, tie_value, pass_number)
                 # A failed page can't be skipped here: fail the run, so the bookmark
@@ -473,6 +501,12 @@ class Sync(object):
                 tie_page += 1
             LOGGER.info(f"{tap_stream_id}: tie at {tie_value}, pass {pass_number}: "
                         f"{returned} returned, {new_in_pass} new.")
+            if pass_number == 1 and returned < per_page:
+                raise RuntimeError(
+                    f"{tap_stream_id}: the tie URL returned {returned} records at "
+                    f"{tie_value}, but a full cursor page ({per_page}) was at that value. "
+                    f"The tie URL doesn't return every record at the value. If the API's "
+                    f"end bound is exclusive, use {{tie_datetime_next}} for it.")
             if pass_number > 1 and new_in_pass == 0:
                 return "done", last_digest
         raise RuntimeError(
@@ -508,6 +542,8 @@ class Sync(object):
         leapfrog past unfetched records, no silent loss. Requires the URL to bound
         both ends of the bookmark field, e.g.
         ...__gte={start_datetime}&...__lt={end_datetime}.
+
+        Returns (state, completed). ``completed`` is False when a window was cut short.
         """
         if bookmark_type == "timestamp":
             start_epoch = get_float_timestamp(start)
@@ -516,6 +552,7 @@ class Sync(object):
             start_epoch = parse_datetime_tz(start).timestamp()
             end_epoch = parse_datetime_tz(end).timestamp()
 
+        completed = True
         for w_start, w_end in iter_window_bounds(start_epoch, end_epoch, window_seconds):
             params = get_windowed_endpoint_params(self.config, tap_stream_id, w_start, w_end)
             # Exclusive upper bound in the bookmark's native format, used both as the
@@ -554,7 +591,7 @@ class Sync(object):
                 singer.write_state(current_state)
             LOGGER.info("Checkpoint: window drained; bookmark advanced to %s" % checkpoint)
 
-        return current_state
+        return current_state, completed
 
 
     def sync(self, raw=False):

@@ -157,3 +157,15 @@ def test_main_syncs_with_and_without_state(monkeypatch, tmp_path, with_state):
 
     assert len(calls) == 1
     assert calls[0] == ({"bookmarks": {"orders": {"last_update": 5}}} if with_state else {})
+
+
+# --- same_bookmark: the stuck-stream check compares bookmark values ----------------
+
+def test_same_bookmark():
+    from tap_rest_api.helper import same_bookmark
+    assert same_bookmark("datetime", "2026-01-01T05:00:00Z", "2026-01-01T00:00:00-05:00")
+    assert not same_bookmark("datetime", "2026-01-01T05:00:01Z", "2026-01-01T00:00:00-05:00")
+    assert same_bookmark("timestamp", 1767225600, 1767225600000)
+    assert same_bookmark("index", 10, "10")
+    assert same_bookmark(None, None, None)
+    assert not same_bookmark("datetime", None, "2026-01-01T00:00:00Z")

@@ -160,7 +160,7 @@ def test_sync_windowed_checkpoints_each_drained_window(monkeypatch):
                              "modified": {"type": "string", "format": "date-time"},
                              "_sdc_extracted_at": {"type": "string", "format": "date-time"}}}
     with S.metrics.record_counter("orders") as counter:
-        final = s._sync_windowed(
+        final, completed = s._sync_windowed(
             {}, "orders", schema,
             "2026-01-01T00:00:00.000000", "2026-01-01T03:00:00.000000",
             "datetime", 3600, None, counter, raw_output=False)
@@ -171,6 +171,7 @@ def test_sync_windowed_checkpoints_each_drained_window(monkeypatch):
     assert bm(states[0]) == _win_end(cfg, "2026-01-01T00:00:00.000000", 1)
     assert bm(states[1]) == _win_end(cfg, "2026-01-01T00:00:00.000000", 2)
     assert bm(final) == _win_end(cfg, "2026-01-01T00:00:00.000000", 3)
+    assert completed
 
 
 def test_sync_windowed_does_not_advance_past_incomplete_window(monkeypatch):
@@ -190,7 +191,7 @@ def test_sync_windowed_does_not_advance_past_incomplete_window(monkeypatch):
 
     s = S.Sync(_windowing_config(), {}, None)
     s.started_at = datetime.datetime.now()
-    final = s._sync_windowed(
+    final, completed = s._sync_windowed(
         {}, "orders", {},
         "2026-01-01T00:00:00.000000", "2026-01-01T03:00:00.000000",
         "datetime", 3600, None, None, raw_output=False)
@@ -200,3 +201,41 @@ def test_sync_windowed_does_not_advance_past_incomplete_window(monkeypatch):
     assert (final["bookmarks"]["orders"]["last_update"]
             == _win_end(_windowing_config(), "2026-01-01T00:00:00.000000", 1))
     assert calls["n"] == 2  # tried window 2, saw it incomplete, stopped
+    assert not completed
+
+
+def _run_windowed_sync(monkeypatch, drained):
+    """sync_rows with 1h windows over 3h; drained(n) says whether call n drains."""
+    import tap_rest_api.sync as S
+    calls = {"n": 0}
+
+    def fake_drain(self, stream, params, schema, end, last_update, prev, counter, raw):
+        calls["n"] += 1
+        return drained(calls["n"]), last_update, prev
+
+    monkeypatch.setattr(S.Sync, "_drain_pages", fake_drain)
+    states = []
+    monkeypatch.setattr(S.singer, "write_state", lambda st: states.append(json.loads(json.dumps(st))))
+    monkeypatch.setattr(S.singer, "write_schema", lambda *a, **k: None)
+    monkeypatch.setattr(S.Schema, "load_schema", lambda self, stream: {})
+    cfg = dict(_windowing_config(), window_size_hours=1,
+               start_datetime="2026-01-01T00:00:00.000000",
+               end_datetime="2026-01-01T03:00:00.000000")
+    s = S.Sync(cfg, {}, None)
+    s.started_at = datetime.datetime.now()
+    return s, states
+
+
+def test_windowed_sync_fails_when_no_window_drains(monkeypatch):
+    """The first window is cut short every run: the bookmark can't move, so fail."""
+    s, states = _run_windowed_sync(monkeypatch, lambda n: False)
+    with pytest.raises(RuntimeError, match="isn't moving forward"):
+        s.sync_rows({}, "orders")
+    assert states  # the state is written before failing
+
+
+def test_windowed_sync_cut_short_after_a_window_drained_does_not_fail(monkeypatch):
+    s, states = _run_windowed_sync(monkeypatch, lambda n: n == 1)
+    state = s.sync_rows({}, "orders")
+    assert state["bookmarks"]["orders"]["last_update"] == _win_end(
+        _windowing_config(), "2026-01-01T00:00:00.000000", 1)
