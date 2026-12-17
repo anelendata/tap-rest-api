@@ -30,7 +30,7 @@ dependencies = [
     "jinja2>=3.1",
     "jsonschema>=2.6.0,<3.dev0",
     "python-dateutil==2.9.0.post0",
-    "requests==2.32.5",
+    "requests==2.33.0",
     "simplejson==3.13.2",
     "singer-python==6.1.1",
 ]
